@@ -1,4 +1,4 @@
-// Bot de alquileres: monoambiente o 2 ambientes en Almagro (CABA), hasta $800.000 CON expensas.
+// Bot de alquileres: monoambiente o 2 ambientes en Almagro y alrededores (CABA), hasta $1.000.000 CON expensas.
 // Fuentes: MercadoLibre Inmuebles (HTTP) + Zonaprop (Chromium headless). Avisa por Telegram con foto.
 // Corre vía GitHub Actions (ver .github/workflows/buscar-alquileres.yml).
 //
@@ -11,13 +11,21 @@ const path = require("path");
 
 // --- Config ---
 
-const TOTAL_MAX_ARS = 800_000; // alquiler + expensas
+const TOTAL_MAX_ARS = 1_000_000; // alquiler + expensas
 const MAX_AMBIENTES = 2; // monoambiente (1) a 2 ambientes
-const BARRIO = "almagro";
+const BARRIOS = {
+  almagro: "Almagro",
+  boedo: "Boedo",
+  caballito: "Caballito",
+  "villa-crespo": "Villa Crespo",
+  balvanera: "Balvanera",
+};
+const ZONA_RE = /almagro|boedo|caballito|villa crespo|balvanera|abasto|once/i;
 
 const EXPENSAS_MIN_CREIBLE = 10_000;
-const ML_PAGES = 3; // 48 avisos por página
-const ZP_PAGES = 3; // 30 avisos por página, ordenados por más recientes
+const MAX_POR_CORRIDA = 30;
+const ML_PAGES = 2; // 48 avisos por página
+const ZP_PAGES = 2; // por barrio: 30 avisos por página, ordenados por más recientes
 
 const STATE_FILE = path.join(__dirname, "sent_ids.json");
 const CHATS_FILE = path.join(__dirname, "chat_ids.json");
@@ -99,8 +107,8 @@ function placeKey(address, price) {
 
 // --- MercadoLibre ---
 
-function buildMLUrl(desde) {
-  const base = `https://inmuebles.mercadolibre.com.ar/departamentos/alquiler/1-a-2-ambientes/capital-federal/${BARRIO}/`;
+function buildMLUrl(barrio, desde) {
+  const base = `https://inmuebles.mercadolibre.com.ar/departamentos/alquiler/1-a-2-ambientes/capital-federal/${barrio}/`;
   const filtro = `_PriceRange_0ARS-${TOTAL_MAX_ARS}ARS`;
   return desde ? `${base}_Desde_${desde}${filtro}_NoIndex_True` : `${base}${filtro}`;
 }
@@ -152,10 +160,10 @@ function parseMLCards(html) {
   return out;
 }
 
-async function fetchML() {
+async function fetchML(barrio) {
   const all = [];
   for (let page = 0; page < ML_PAGES; page++) {
-    const url = buildMLUrl(page === 0 ? null : 1 + page * 48);
+    const url = buildMLUrl(barrio, page === 0 ? null : 1 + page * 48);
     try {
       const res = await fetch(url, { headers: { "User-Agent": USER_AGENT, "Accept-Language": "es-AR,es;q=0.9" } });
       if (!res.ok) {
@@ -250,12 +258,12 @@ async function launchBrowser() {
   }
 }
 
-async function fetchZonaprop(browser) {
+async function fetchZonaprop(browser, barrio) {
   if (!browser) return [];
   const all = [];
   for (let page = 1; page <= ZP_PAGES; page++) {
     const suffix = page === 1 ? "" : `-pagina-${page}`;
-    const url = `https://www.zonaprop.com.ar/departamentos-alquiler-${BARRIO}-menos-${TOTAL_MAX_ARS}-pesos-orden-publicado-descendente${suffix}.html`;
+    const url = `https://www.zonaprop.com.ar/departamentos-alquiler-${barrio}-menos-${TOTAL_MAX_ARS}-pesos-orden-publicado-descendente${suffix}.html`;
     let found = [];
     for (let intento = 1; intento <= 2 && found.length === 0; intento++) {
       const ctx = await browser.newContext({ locale: "es-AR", userAgent: USER_AGENT });
@@ -280,14 +288,14 @@ async function fetchZonaprop(browser) {
 
 // --- Filtros ---
 
-const DESCARTE = /temporari[oa]|temporal|\bventa\b|compartid[oa]|habitaci[oó]n en|cochera en alquiler/i;
+const DESCARTE = /temporari[oa]|temporal|\bventa\b|compartid[oa]|habitaci[oó]n (en|con|individual)|pensi[oó]n|cochera en alquiler/i;
 
 function passesBasics(l) {
   if (l.rent == null || l.currency !== "ARS") return false;
   if (l.rent > TOTAL_MAX_ARS) return false; // aunque no hubiera expensas, ya se pasa
   if (DESCARTE.test(l.title)) return false;
   if (l.ambientes != null && l.ambientes > MAX_AMBIENTES) return false;
-  if (l.address && !/almagro/i.test(l.address)) return false;
+  if (l.address && !ZONA_RE.test(l.address)) return false;
   return true;
 }
 
@@ -299,7 +307,7 @@ function totalOf(l) {
 
 function formatCaption(l) {
   const tipo = l.ambientes === 1 ? "Monoambiente" : l.ambientes === 2 ? "2 ambientes" : "Mono/2 amb.";
-  const lines = [`🏠 ${tipo} · ${l.m2 ? l.m2 + " m² · " : ""}Almagro`];
+  const lines = [`🏠 ${tipo} · ${l.m2 ? l.m2 + " m² · " : ""}${l.barrio || "Zona Almagro"}`];
   lines.push(l.title);
   if (l.expensas != null) {
     lines.push(`💰 ${formatMoney(l.rent)} + ${formatMoney(l.expensas)} exp. = ${formatMoney(totalOf(l))}`);
@@ -345,10 +353,13 @@ async function main() {
   const expCache = loadJson(EXPENSAS_FILE, {});
 
   const browser = await launchBrowser();
-  let ml, zp;
+  const ml = [], zp = [];
   try {
-    ml = await fetchML();
-    zp = await fetchZonaprop(browser);
+    for (const [slug, nombre] of Object.entries(BARRIOS)) {
+      const conBarrio = (avisos) => avisos.map((l) => ({ ...l, barrio: nombre }));
+      ml.push(...conBarrio(await fetchML(slug)));
+      zp.push(...conBarrio(await fetchZonaprop(browser, slug)));
+    }
   } finally {
     if (browser) await browser.close().catch(() => {});
   }
@@ -398,7 +409,7 @@ async function main() {
       if (!g.image && l.image) g.image = l.image;
     }
   }
-  const vigentes = [...groups.values(), ...solos].sort((a, b) => totalOf(a) - totalOf(b));
+  const vigentes = [...groups.values(), ...solos].sort((a, b) => (a.expensas == null) - (b.expensas == null) || totalOf(a) - totalOf(b));
   // Además del id, se recuerda el lugar: así un aviso enviado desde ML (PC) no se repite desde Zonaprop (nube).
   const sentPlace = (g) => g.placeKey && sentIds["lugar:" + g.placeKey];
   const fresh = vigentes.filter((g) => !g.ids.some((id) => sentIds[id]) && !sentPlace(g));
@@ -430,11 +441,12 @@ async function main() {
 
   const delivered = new Set();
   for (const chatId of chatIds) {
-    const lista = chatId === bienvenida ? vigentes : fresh;
+    // Tope por corrida para no inundar el chat: lo que no entra queda sin marcar y sale en la próxima.
+    const lista = (chatId === bienvenida ? vigentes : fresh).slice(0, MAX_POR_CORRIDA);
     if (lista.length === 0) continue;
     const headerOk = await tgPost("sendMessage", {
       chat_id: chatId,
-      text: `🏠 ${lista.length} alquiler(es) ${chatId === bienvenida ? "vigente(s)" : "nuevo(s)"} en Almagro — mono o 2 amb., hasta ${formatMoney(TOTAL_MAX_ARS)} con expensas:`,
+      text: `🏠 ${lista.length} alquiler(es) ${chatId === bienvenida ? "vigente(s)" : "nuevo(s)"} en Almagro y alrededores — mono o 2 amb., hasta ${formatMoney(TOTAL_MAX_ARS)} con expensas:`,
     });
     if (!headerOk) continue; // chat que no inició el bot o lo bloqueó: no se insiste con cada aviso
     for (const l of lista) {
@@ -442,6 +454,9 @@ async function main() {
       await sleep(400);
     }
   }
+
+  // CARGA_INICIAL=1 (una sola vez, al cambiar de zona o precio): lo que ya estaba publicado queda visto.
+  if (process.env.CARGA_INICIAL === "1" && delivered.size) for (const l of fresh) delivered.add(l);
 
   // Solo se marca como enviado lo que llegó a al menos un destinatario: si Telegram falla, se reintenta.
   const now = new Date().toISOString();
